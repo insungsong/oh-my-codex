@@ -132,6 +132,22 @@ fn raw_mode_preserves_stdout_and_stderr() {
     assert_eq!(String::from_utf8_lossy(&output.stderr), "warn\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn raw_mode_fails_closed_on_large_stdout() {
+    let output = Command::new(sparkshell_bin())
+        .env("OMX_SPARKSHELL_OUTPUT_LIMIT_BYTES", "1024")
+        .arg("sh")
+        .arg("-c")
+        .arg("head -c 4096 /dev/zero")
+        .output()
+        .expect("run sparkshell");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("stdout exceeded output limit of 1024 bytes"), "{stderr}");
+}
+
 #[test]
 fn summary_mode_uses_local_api_and_model_override() {
     let request_log = Arc::new(Mutex::new(String::new()));

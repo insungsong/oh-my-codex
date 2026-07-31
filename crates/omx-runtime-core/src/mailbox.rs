@@ -90,6 +90,12 @@ impl MailboxLog {
         &self.records
     }
 
+    /// Remove records that have reached the terminal delivered state.
+    pub fn prune_delivered(&mut self) {
+        self.records
+            .retain(|record| record.delivered_at.is_none());
+    }
+
     fn find_mut(&mut self, message_id: &str) -> Result<&mut MailboxRecord, MailboxError> {
         self.records
             .iter_mut()
@@ -246,6 +252,20 @@ mod tests {
         log.mark_delivered("msg-2").unwrap();
         assert!(log.records()[1].delivered_at.is_some());
         assert!(log.records()[0].delivered_at.is_none());
+    }
+
+    #[test]
+    fn prune_delivered_keeps_pending_records() {
+        let mut log = MailboxLog::new();
+        log.create("msg-pending", "a", "b", "keep");
+        log.create("msg-delivered", "b", "a", "remove");
+        log.mark_notified("msg-delivered").unwrap();
+        log.mark_delivered("msg-delivered").unwrap();
+
+        log.prune_delivered();
+
+        assert_eq!(log.records().len(), 1);
+        assert_eq!(log.records()[0].message_id, "msg-pending");
     }
 
     #[test]

@@ -262,18 +262,24 @@ impl RuntimeEngine {
         &self.event_log
     }
 
-    /// Remove events for dispatches that reached Delivered or Failed status.
+    /// Remove terminal dispatch and delivered mailbox history.
     pub fn compact(&mut self) {
-        // Collect request_ids that are delivered or failed
-        let terminal_ids: std::collections::HashSet<&str> = self
+        let terminal_dispatch_ids: std::collections::HashSet<&str> = self
             .dispatch
             .records()
             .iter()
-            .filter(|r| {
-                r.status == crate::dispatch::DispatchStatus::Delivered
-                    || r.status == crate::dispatch::DispatchStatus::Failed
+            .filter(|record| {
+                record.status == crate::dispatch::DispatchStatus::Delivered
+                    || record.status == crate::dispatch::DispatchStatus::Failed
             })
-            .map(|r| r.request_id.as_str())
+            .map(|record| record.request_id.as_str())
+            .collect();
+        let delivered_message_ids: std::collections::HashSet<&str> = self
+            .mailbox
+            .records()
+            .iter()
+            .filter(|record| record.delivered_at.is_some())
+            .map(|record| record.message_id.as_str())
             .collect();
 
         self.event_log.retain(|event| match event {
@@ -281,11 +287,17 @@ impl RuntimeEngine {
             | RuntimeEvent::DispatchNotified { request_id, .. }
             | RuntimeEvent::DispatchDelivered { request_id }
             | RuntimeEvent::DispatchFailed { request_id, .. } => {
-                !terminal_ids.contains(request_id.as_str())
+                !terminal_dispatch_ids.contains(request_id.as_str())
+            }
+            RuntimeEvent::MailboxMessageCreated { message_id, .. }
+            | RuntimeEvent::MailboxNotified { message_id }
+            | RuntimeEvent::MailboxDelivered { message_id } => {
+                !delivered_message_ids.contains(message_id.as_str())
             }
             _ => true,
         });
         self.dispatch.prune_terminal_records();
+        self.mailbox.prune_delivered();
     }
 
     pub fn persist(&self) -> Result<(), EngineError> {
@@ -1140,6 +1152,67 @@ mod tests {
             remaining[0],
             RuntimeEvent::DispatchQueued { request_id, .. } if request_id == "req-pending"
         ));
+    }
+
+    #[test]
+    fn compact_removes_delivered_mailbox_records_and_events_after_reload() {
+        let dir = std::env::temp_dir().join("omx-runtime-test-mailbox-compact");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine = RuntimeEngine::new().with_state_dir(&dir);
+
+        engine
+            .process(RuntimeCommand::CreateMailboxMessage {
+                message_id: "msg-pending".into(),
+                from_worker: "worker-1".into(),
+                to_worker: "leader".into(),
+                body: "keep this body".into(),
+            })
+            .unwrap();
+        engine
+            .process(RuntimeCommand::CreateMailboxMessage {
+                message_id: "msg-delivered".into(),
+                from_worker: "worker-2".into(),
+                to_worker: "leader".into(),
+                body: "remove this body".into(),
+            })
+            .unwrap();
+        engine
+            .process(RuntimeCommand::MarkMailboxNotified {
+                message_id: "msg-delivered".into(),
+            })
+            .unwrap();
+        engine
+            .process(RuntimeCommand::MarkMailboxDelivered {
+                message_id: "msg-delivered".into(),
+            })
+            .unwrap();
+
+        engine.compact();
+        engine.persist().unwrap();
+
+        assert_eq!(engine.mailbox.records().len(), 1);
+        assert_eq!(engine.mailbox.records()[0].message_id, "msg-pending");
+        assert_eq!(engine.event_log().len(), 1);
+        assert!(matches!(
+            &engine.event_log()[0],
+            RuntimeEvent::MailboxMessageCreated { message_id, body, .. }
+                if message_id == "msg-pending" && body.as_deref() == Some("keep this body")
+        ));
+
+        let mut loaded = RuntimeEngine::load(&dir).unwrap();
+        assert_eq!(loaded.mailbox.records(), engine.mailbox.records());
+        assert_eq!(loaded.event_log(), engine.event_log());
+        loaded.compact();
+        assert_eq!(loaded.mailbox.records(), engine.mailbox.records());
+        assert_eq!(loaded.event_log(), engine.event_log());
+
+        let mailbox_json = std::fs::read_to_string(dir.join("mailbox.json")).unwrap();
+        assert!(!mailbox_json.contains("msg-delivered"));
+        assert!(!mailbox_json.contains("remove this body"));
+        let events_json = std::fs::read_to_string(dir.join("events.json")).unwrap();
+        assert!(!events_json.contains("msg-delivered"));
+        assert!(!events_json.contains("remove this body"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

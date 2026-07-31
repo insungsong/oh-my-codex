@@ -3,14 +3,16 @@ use crate::exec::CommandOutput;
 use crate::prompt::build_summary_prompt;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 pub const DEFAULT_SUMMARY_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_API_RESPONSE_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_API_BASE_URL: &str = "http://127.0.0.1:14510";
 pub const DEFAULT_SPARK_MODEL: &str = "gpt-5.6-luna";
 pub const DEFAULT_STANDARD_MODEL: &str = "gpt-5.6-terra";
+const API_RESPONSE_LIMIT_BYTES_ENV: &str = "OMX_SPARKSHELL_API_RESPONSE_LIMIT_BYTES";
 
 pub fn resolve_model() -> String {
     env::var("OMX_SPARKSHELL_MODEL")
@@ -54,6 +56,28 @@ pub fn read_summary_timeout_ms() -> u64 {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_SUMMARY_TIMEOUT_MS)
+}
+
+fn api_response_limit_bytes() -> usize {
+    env::var(API_RESPONSE_LIMIT_BYTES_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_API_RESPONSE_LIMIT_BYTES)
+}
+
+fn read_api_response_bounded(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(limit.min(8 * 1024));
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("local API response exceeded limit of {limit} bytes"),
+        ));
+    }
+    Ok(bytes)
 }
 
 pub fn summarize_output(
@@ -238,9 +262,7 @@ fn post_json(
         .flush()
         .map_err(|error| map_api_io_error(error, timeout_ms, "local API flush failed"))?;
 
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
+    let raw = read_api_response_bounded(&mut stream, api_response_limit_bytes())
         .map_err(|error| map_api_io_error(error, timeout_ms, "local API read failed"))?;
     let response = String::from_utf8_lossy(&raw);
     let (head, response_body) = response.split_once("\r\n\r\n").ok_or_else(|| {
@@ -557,12 +579,41 @@ fn render_section(name: &str, entries: &[String]) -> String {
 #[allow(unused_unsafe)]
 mod tests {
     use super::{
-        extract_output_text, normalize_summary, parse_http_url, read_summary_timeout_ms,
-        resolve_fallback_model, resolve_instructions_file, resolve_model, DEFAULT_SPARK_MODEL,
-        DEFAULT_STANDARD_MODEL, DEFAULT_SUMMARY_TIMEOUT_MS,
+        api_response_limit_bytes, extract_output_text, normalize_summary, parse_http_url,
+        read_api_response_bounded, read_summary_timeout_ms, resolve_fallback_model,
+        resolve_instructions_file, resolve_model, DEFAULT_API_RESPONSE_LIMIT_BYTES,
+        DEFAULT_SPARK_MODEL, DEFAULT_STANDARD_MODEL, DEFAULT_SUMMARY_TIMEOUT_MS,
     };
     use crate::test_support::env_lock;
     use std::env;
+
+    #[test]
+    fn bounded_api_response_reader_accepts_limit_and_rejects_limit_plus_one() {
+        let mut exact = std::io::Cursor::new(b"1234".to_vec());
+        assert_eq!(read_api_response_bounded(&mut exact, 4).unwrap(), b"1234");
+
+        let mut oversized = std::io::Cursor::new(b"12345".to_vec());
+        let error = read_api_response_bounded(&mut oversized, 4)
+            .expect_err("oversized API response should fail");
+        assert!(error.to_string().contains("exceeded limit of 4 bytes"));
+        assert_eq!(oversized.position(), 5);
+    }
+
+    #[test]
+    fn api_response_limit_defaults_for_invalid_values() {
+        let _guard = env_lock();
+        unsafe {
+            env::set_var("OMX_SPARKSHELL_API_RESPONSE_LIMIT_BYTES", "0");
+        }
+        assert_eq!(api_response_limit_bytes(), DEFAULT_API_RESPONSE_LIMIT_BYTES);
+        unsafe {
+            env::set_var("OMX_SPARKSHELL_API_RESPONSE_LIMIT_BYTES", "invalid");
+        }
+        assert_eq!(api_response_limit_bytes(), DEFAULT_API_RESPONSE_LIMIT_BYTES);
+        unsafe {
+            env::remove_var("OMX_SPARKSHELL_API_RESPONSE_LIMIT_BYTES");
+        }
+    }
 
     #[test]
     fn model_resolution_prefers_sparkshell_override() {

@@ -1,9 +1,16 @@
 use crate::error::SparkshellError;
 #[cfg(windows)]
 use std::ffi::OsStr;
+use std::io::{self, Read};
 #[cfg(windows)]
 use std::path::Path;
-use std::process::{Command, ExitStatus, Output};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::Duration;
+
+const COMMAND_OUTPUT_LIMIT_BYTES_ENV: &str = "OMX_SPARKSHELL_OUTPUT_LIMIT_BYTES";
+const DEFAULT_COMMAND_OUTPUT_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CommandOutput {
@@ -111,18 +118,132 @@ pub fn execute_command(argv: &[String]) -> Result<CommandOutput, SparkshellError
         ));
     }
 
+    let output_limit = command_output_limit_bytes();
     let mut command = build_command(&argv[0], &argv[1..]);
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = command.output()?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::Other, "failed to capture subprocess stdout")
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::Other, "failed to capture subprocess stderr")
+    })?;
+    let stdout_reader = spawn_pipe_reader(stdout, "stdout", output_limit);
+    let stderr_reader = spawn_pipe_reader(stderr, "stderr", output_limit);
+    let mut stdout_bytes = None;
+    let mut stderr_bytes = None;
 
-    Ok(CommandOutput {
-        status,
-        stdout,
-        stderr,
-    })
+    loop {
+        if let Err(error) = poll_pipe_reader(&stdout_reader, &mut stdout_bytes)
+            .and_then(|()| poll_pipe_reader(&stderr_reader, &mut stderr_bytes))
+        {
+            terminate_child(&mut child);
+            return Err(error.into());
+        }
+
+        let status = match child.try_wait() {
+            Ok(status) => status,
+            Err(error) => {
+                terminate_child(&mut child);
+                return Err(error.into());
+            }
+        };
+        if let Some(status) = status {
+            let stdout = match stdout_bytes {
+                Some(bytes) => bytes,
+                None => receive_pipe_reader(&stdout_reader)?,
+            };
+            let stderr = match stderr_bytes {
+                Some(bytes) => bytes,
+                None => receive_pipe_reader(&stderr_reader)?,
+            };
+            return Ok(CommandOutput {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn command_output_limit_bytes() -> usize {
+    std::env::var(COMMAND_OUTPUT_LIMIT_BYTES_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_COMMAND_OUTPUT_LIMIT_BYTES)
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: R,
+    stream: &'static str,
+    output_limit: usize,
+) -> Receiver<io::Result<Vec<u8>>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(read_pipe_bounded(pipe, stream, output_limit));
+    });
+    receiver
+}
+
+fn read_pipe_bounded<R: Read>(
+    mut pipe: R,
+    stream: &'static str,
+    output_limit: usize,
+) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(output_limit.min(8 * 1024));
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        let count = pipe.read(&mut chunk)?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+        if bytes.len().saturating_add(count) > output_limit {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!(
+                    "subprocess {stream} exceeded output limit of {output_limit} bytes"
+                ),
+            ));
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+}
+
+fn poll_pipe_reader(
+    receiver: &Receiver<io::Result<Vec<u8>>>,
+    bytes: &mut Option<Vec<u8>>,
+) -> io::Result<()> {
+    if bytes.is_some() {
+        return Ok(());
+    }
+    match receiver.try_recv() {
+        Ok(result) => {
+            *bytes = Some(result?);
+            Ok(())
+        }
+        Err(TryRecvError::Empty) => Ok(()),
+        Err(TryRecvError::Disconnected) => Err(io::Error::new(
+            io::ErrorKind::Other,
+            "subprocess output reader disconnected",
+        )),
+    }
+}
+
+fn receive_pipe_reader(receiver: &Receiver<io::Result<Vec<u8>>>) -> io::Result<Vec<u8>> {
+    receiver.recv().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::Other,
+            "subprocess output reader disconnected",
+        )
+    })?
+}
+
+fn terminate_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn build_command(command_name: &str, args: &[String]) -> Command {
@@ -180,7 +301,23 @@ fn build_windows_command(command_name: &str, args: &[String]) -> Command {
 
 #[cfg(test)]
 mod tests {
-    use super::{execute_command, resolve_shell_argv_for_platform, ShellPlatform};
+    use super::{
+        execute_command, read_pipe_bounded, resolve_shell_argv_for_platform, ShellPlatform,
+    };
+
+    #[test]
+    fn bounded_pipe_reader_preserves_raw_bytes_at_limit() {
+        let bytes = vec![0xff, 0x00, b'a', b'b'];
+        let output = read_pipe_bounded(std::io::Cursor::new(bytes.clone()), "stdout", 4).unwrap();
+        assert_eq!(output, bytes);
+    }
+
+    #[test]
+    fn bounded_pipe_reader_rejects_limit_plus_one() {
+        let error = read_pipe_bounded(std::io::Cursor::new(b"12345"), "stderr", 4)
+            .expect_err("oversized pipe should fail");
+        assert!(error.to_string().contains("stderr exceeded output limit"));
+    }
 
     #[test]
     fn rejects_missing_command() {

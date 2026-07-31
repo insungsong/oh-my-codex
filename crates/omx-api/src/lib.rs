@@ -16,6 +16,7 @@ pub type Result<T> = std::result::Result<T, OmxApiError>;
 pub const DEFAULT_API_PORT: u16 = 14510;
 pub const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const CODEX_RESPONSES_PATH: &str = "/responses";
 const CODEX_IMAGES_GENERATIONS_PATH: &str = "/images/generations";
 const CODEX_DEFAULT_ORIGINATOR: &str = "codex_cli_rs";
@@ -52,6 +53,25 @@ impl From<serde_json::Error> for OmxApiError {
     fn from(error: serde_json::Error) -> Self {
         Self::Json(error)
     }
+}
+
+fn read_http_response_bounded(
+    reader: &mut impl Read,
+    limit: usize,
+    source: &str,
+) -> Result<String> {
+    let mut bytes = Vec::with_capacity(limit.min(8 * 1024));
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(OmxApiError::Message(format!(
+            "{source} response too large: exceeds {limit} bytes"
+        )));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        OmxApiError::Message(format!("{source} response is not valid UTF-8"))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1268,8 +1288,11 @@ fn post_codex_responses_to_url(url: &str, body: &Value, auth: &CodexOAuth) -> Re
         payload.len()
     )?;
     stream.write_all(&payload)?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
+    let raw = read_http_response_bounded(
+        &mut stream,
+        MAX_HTTP_RESPONSE_BYTES,
+        "private backend",
+    )?;
     let (head, response_body) = split_http_response(&raw)?;
     let status = head
         .lines()
@@ -1307,8 +1330,11 @@ fn post_codex_image_to_url(url: &str, body: &Value, auth: &CodexOAuth) -> Result
         payload.len()
     )?;
     stream.write_all(&payload)?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
+    let raw = read_http_response_bounded(
+        &mut stream,
+        MAX_HTTP_RESPONSE_BYTES,
+        "private backend",
+    )?;
     let (head, response_body) = split_http_response(&raw)?;
     let status = head
         .lines()
@@ -1364,8 +1390,11 @@ fn post_codex_image_via_responses_to_url(
         payload.len()
     )?;
     stream.write_all(&payload)?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
+    let raw = read_http_response_bounded(
+        &mut stream,
+        MAX_HTTP_RESPONSE_BYTES,
+        "private backend",
+    )?;
     let (head, response_body) = split_http_response(&raw)?;
     let status = head
         .lines()
@@ -1843,8 +1872,8 @@ pub fn http_request_with_bearer(
     }
     write!(stream, "Connection: close\r\n\r\n")?;
     stream.write_all(body)?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response)?;
+    let response =
+        read_http_response_bounded(&mut stream, MAX_HTTP_RESPONSE_BYTES, "local API")?;
     Ok(response)
 }
 
@@ -2391,6 +2420,22 @@ mod tests {
             assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
         }
         assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn bounded_http_response_reader_accepts_exact_limit() {
+        let mut input = std::io::Cursor::new(b"1234".to_vec());
+        let response = read_http_response_bounded(&mut input, 4, "test").unwrap();
+        assert_eq!(response, "1234");
+    }
+
+    #[test]
+    fn bounded_http_response_reader_rejects_limit_plus_one() {
+        let mut input = std::io::Cursor::new(b"12345".to_vec());
+        let error = read_http_response_bounded(&mut input, 4, "test")
+            .expect_err("oversized response should fail");
+        assert!(error.to_string().contains("response too large"), "{error}");
+        assert_eq!(input.position(), 5);
     }
 
     #[test]
