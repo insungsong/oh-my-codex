@@ -3201,11 +3201,9 @@ function getInstallableSparkLaneAgentNames(): string[] {
 }
 
 /**
- * Surface effective Spark/model lane routing and flag the common reasons the
- * `gpt-5.6-luna` quota stays unused even though resolution is wired
- * (issue #2757): a missing/stale installed Spark-lane agent toml, a model that
- * diverges from the resolved Spark default, or a non-default provider that does
- * not draw from native Spark quota.
+ * Surface effective fast-role routing. A Spark model distinct from the standard
+ * model has its own native quota lane; otherwise native fast roles use the
+ * standard-compatible route and `omx sparkshell` remains an explicit opt-in.
  */
 export function checkSparkRouting(paths: DoctorPaths): Check {
 	const name = "Spark routing";
@@ -3224,6 +3222,13 @@ export function checkSparkRouting(paths: DoctorPaths): Check {
 	const laneSummary =
 		`lanes: frontier=\`${frontierModel}\`, standard=\`${standardModel}\`, ` +
 		`spark=\`${sparkModel}\` (source: ${sparkSource})`;
+	const usesStandardCompatibleRouting = sparkModel === standardModel;
+	const routingSummary = usesStandardCompatibleRouting
+		? `${laneSummary}; standard-compatible child routing; \`omx sparkshell\` is explicit opt-in`
+		: laneSummary;
+	const issueLabel = usesStandardCompatibleRouting
+		? "standard-compatible child routing issue(s)"
+		: "Spark lane issue(s)";
 
 	const sparkAgents = getInstallableSparkLaneAgentNames();
 	if (sparkAgents.length === 0) {
@@ -3231,8 +3236,10 @@ export function checkSparkRouting(paths: DoctorPaths): Check {
 			name,
 			status: "warn",
 			message:
-				`${laneSummary}; no installable Spark-eligible (fast) native agent is defined, ` +
-				`so native subagents will not consume Spark quota`,
+				usesStandardCompatibleRouting
+					? `${routingSummary}; no installable fast native agent is defined`
+					: `${laneSummary}; no installable Spark-eligible (fast) native agent is defined, ` +
+						`so native subagents will not consume Spark quota`,
 		};
 	}
 
@@ -3271,7 +3278,9 @@ export function checkSparkRouting(paths: DoctorPaths): Check {
 		}
 		if (info.model !== sparkModel) {
 			problems.push(
-				`${agentName}.toml model is \`${info.model}\` but the resolved Spark model is \`${sparkModel}\` (stale install; run \`omx setup --force\`)`,
+				`${agentName}.toml model is \`${info.model}\` but the resolved ${
+					usesStandardCompatibleRouting ? "standard-compatible" : "Spark"
+				} model is \`${sparkModel}\` (stale install; run \`omx setup --force\`)`,
 			);
 			continue;
 		}
@@ -3283,7 +3292,9 @@ export function checkSparkRouting(paths: DoctorPaths): Check {
 		}
 		if (info.modelProvider && info.modelProvider !== "openai") {
 			problems.push(
-				`${agentName}.toml routes Spark via non-default model_provider \`${info.modelProvider}\`; native Codex Spark quota only moves when Spark is served by the default provider`,
+				usesStandardCompatibleRouting
+					? `${agentName}.toml routes standard-compatible child routing via non-default model_provider \`${info.modelProvider}\`; verify that provider intentionally serves the native fast role`
+					: `${agentName}.toml routes Spark via non-default model_provider \`${info.modelProvider}\`; native Codex Spark quota only moves when Spark is served by the default provider`,
 			);
 			continue;
 		}
@@ -3298,7 +3309,7 @@ export function checkSparkRouting(paths: DoctorPaths): Check {
 		return {
 			name,
 			status: "warn",
-			message: `${laneSummary}; Spark lane issue(s): ${problems.join("; ")}`,
+			message: `${routingSummary}; ${issueLabel}: ${problems.join("; ")}`,
 		};
 	}
 
@@ -3306,8 +3317,10 @@ export function checkSparkRouting(paths: DoctorPaths): Check {
 		name,
 		status: "pass",
 		message:
-			`${laneSummary}; Spark-lane native agent(s) wired: ${wired.join(", ")}. ` +
-			`If Spark quota is still unused, the leader may not be delegating read-only lookups to the Spark lane, or the Codex usage view may lag.`,
+			usesStandardCompatibleRouting
+				? `${routingSummary}; native fast agent(s) wired: ${wired.join(", ")}`
+				: `${laneSummary}; Spark-lane native agent(s) wired: ${wired.join(", ")}. ` +
+					`If Spark quota is still unused, the leader may not be delegating read-only lookups to the Spark lane, or the Codex usage view may lag.`,
 	};
 }
 

@@ -54,15 +54,24 @@ function writeExploreToml(body: string): void {
   writeFileSync(join(workDir, 'agents', 'explore.toml'), body);
 }
 
+function useStandardCompatibleRouting(): void {
+  process.env.OMX_DEFAULT_STANDARD_MODEL = SPARK_DEFAULT;
+}
+
 describe('checkSparkRouting', () => {
-  it('passes and names the resolved Spark model when the lane is wired correctly', () => {
+  it('reports standard-compatible child routing when Spark and standard resolve to the same model', () => {
+    useStandardCompatibleRouting();
     writeExploreToml(
       `name = "explore"\nmodel = "${SPARK_DEFAULT}"\n`,
     );
     const result = checkSparkRouting(makePaths(workDir));
     assert.equal(result.status, 'pass');
     assert.match(result.message, new RegExp(SPARK_DEFAULT));
-    assert.match(result.message, /wired/);
+    assert.match(result.message, /standard-compatible child routing/);
+    assert.match(result.message, /omx sparkshell.*explicit opt-in/);
+    assert.match(result.message, /native fast agent\(s\) wired/);
+    assert.doesNotMatch(result.message, /Spark-lane native agent\(s\) wired/);
+    assert.doesNotMatch(result.message, /If Spark quota is still unused/);
     assert.match(result.message, /spark=/);
   });
 
@@ -86,22 +95,30 @@ describe('checkSparkRouting', () => {
     assert.match(result.message, /source: \.omx-config\.json models\.team_low_complexity/);
   });
 
-  it('warns when the Spark-lane agent toml is missing', () => {
+  it('warns when the standard-compatible fast agent toml is missing', () => {
+    useStandardCompatibleRouting();
     const result = checkSparkRouting(makePaths(workDir));
     assert.equal(result.status, 'warn');
+    assert.match(result.message, /standard-compatible child routing/);
+    assert.match(result.message, /omx sparkshell.*explicit opt-in/);
     assert.match(result.message, /explore\.toml is missing/);
     assert.match(result.message, /omx setup --force/);
+    assert.doesNotMatch(result.message, /Spark quota/);
   });
 
-  it('warns when the installed model diverges from the resolved Spark model', () => {
+  it('warns when the installed model diverges from the resolved standard-compatible model', () => {
+    useStandardCompatibleRouting();
     writeExploreToml(`name = "explore"\nmodel = "gpt-5.6-terra"\n`);
     const result = checkSparkRouting(makePaths(workDir));
     assert.equal(result.status, 'warn');
     assert.match(result.message, /gpt-5\.6-terra/);
+    assert.match(result.message, /resolved standard-compatible model/);
+    assert.doesNotMatch(result.message, /Spark quota/);
     assert.match(result.message, /stale install/);
   });
 
   it('passes and reports intentional explore model override instead of stale spark guidance', () => {
+    useStandardCompatibleRouting();
     writeFileSync(join(workDir, '.omx-config.json'), JSON.stringify({
       agentModels: {
         explore: 'gpt-5.6-sol-explore',
@@ -117,7 +134,8 @@ describe('checkSparkRouting', () => {
     assert.doesNotMatch(result.message, /stale install/);
   });
 
-  it('warns when the Spark-lane agent routes through a non-default provider', () => {
+  it('warns when the standard-compatible fast agent routes through a non-default provider', () => {
+    useStandardCompatibleRouting();
     writeExploreToml(
       `name = "explore"\nmodel = "${SPARK_DEFAULT}"\nmodel_provider = "my-proxy"\n`,
     );
@@ -125,5 +143,44 @@ describe('checkSparkRouting', () => {
     assert.equal(result.status, 'warn');
     assert.match(result.message, /non-default model_provider/);
     assert.match(result.message, /my-proxy/);
+    assert.match(result.message, /standard-compatible child routing/);
+    assert.doesNotMatch(result.message, /Spark quota/);
+  });
+
+  it('preserves separate Spark quota diagnostics when Spark differs from standard', () => {
+    process.env.OMX_DEFAULT_STANDARD_MODEL = 'gpt-5.6-terra';
+    writeExploreToml(
+      `name = "explore"\nmodel = "${SPARK_DEFAULT}"\n`,
+    );
+
+    const result = checkSparkRouting(makePaths(workDir));
+
+    assert.equal(result.status, 'pass');
+    assert.match(result.message, /Spark-lane native agent\(s\) wired/);
+    assert.match(result.message, /If Spark quota is still unused/);
+  });
+
+  it('preserves separate Spark mismatch diagnostics when Spark differs from standard', () => {
+    process.env.OMX_DEFAULT_STANDARD_MODEL = 'gpt-5.6-terra';
+    writeExploreToml('name = "explore"\nmodel = "gpt-5.6-terra"\n');
+
+    const result = checkSparkRouting(makePaths(workDir));
+
+    assert.equal(result.status, 'warn');
+    assert.match(result.message, /Spark lane issue\(s\)/);
+    assert.match(result.message, /resolved Spark model/);
+  });
+
+  it('preserves separate Spark provider diagnostics when Spark differs from standard', () => {
+    process.env.OMX_DEFAULT_STANDARD_MODEL = 'gpt-5.6-terra';
+    writeExploreToml(
+      `name = "explore"\nmodel = "${SPARK_DEFAULT}"\nmodel_provider = "my-proxy"\n`,
+    );
+
+    const result = checkSparkRouting(makePaths(workDir));
+
+    assert.equal(result.status, 'warn');
+    assert.match(result.message, /routes Spark via non-default model_provider/);
+    assert.match(result.message, /native Codex Spark quota/);
   });
 });
