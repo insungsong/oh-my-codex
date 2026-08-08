@@ -11,7 +11,7 @@ pub const DEFAULT_SUMMARY_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_API_BASE_URL: &str = "http://127.0.0.1:14510";
 pub const DEFAULT_SPARK_MODEL: &str = "gpt-5.3-codex-spark";
 pub const DEFAULT_FALLBACK_MODEL: &str = "gpt-5.6-luna";
-pub const DEFAULT_SPARK_REASONING_EFFORT: &str = "low";
+pub const DEFAULT_SPARK_REASONING_EFFORT: &str = "xhigh";
 pub const DEFAULT_FALLBACK_REASONING_EFFORT: &str = "max";
 
 #[derive(Debug)]

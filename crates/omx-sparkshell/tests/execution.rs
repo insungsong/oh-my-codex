@@ -200,7 +200,7 @@ fn summary_mode_uses_local_api_and_model_override() {
     let request = request_log.lock().expect("request log");
     assert!(request.starts_with("POST /v1/responses HTTP/1.1"));
     assert!(request.contains("\"model\":\"spark-test-model\""));
-    assert!(request.contains("\"reasoning\":{\"effort\":\"low\"}"));
+    assert!(request.contains("\"reasoning\":{\"effort\":\"xhigh\"}"));
     assert!(request.contains("Command family: generic-shell"));
     assert!(request.contains("<<<STDOUT"));
     assert!(request.contains("one\\ntwo"));
@@ -270,7 +270,7 @@ fn summary_mode_injects_model_instructions_file_override() {
 
     assert!(output.status.success());
     let request = request_log.lock().expect("request log");
-    assert!(request.contains("\"reasoning\":{\"effort\":\"low\"}"));
+    assert!(request.contains("\"reasoning\":{\"effort\":\"xhigh\"}"));
     assert!(request.contains("\"instructions\":\"# sparkshell instructions\\n\""));
 
     let _ = fs::remove_dir_all(temp);
@@ -472,7 +472,7 @@ fn summary_mode_does_not_retry_for_ineligible_429_or_generic_5xx_responses() {
 }
 
 #[test]
-fn summary_mode_uses_spark_low_and_luna_max_defaults() {
+fn summary_mode_uses_spark_xhigh_and_luna_max_defaults() {
     let request_log = Arc::new(Mutex::new(Vec::new()));
     let request_log_for_server = Arc::clone(&request_log);
     let (base_url, server) = start_api_server(2, move |request| {
@@ -516,7 +516,7 @@ fn summary_mode_uses_spark_low_and_luna_max_defaults() {
     let requests = request_log.lock().expect("request log");
     assert_eq!(requests.len(), 2);
     assert!(requests[0].contains("\"model\":\"gpt-5.3-codex-spark\""));
-    assert!(requests[0].contains("\"reasoning\":{\"effort\":\"low\"}"));
+    assert!(requests[0].contains("\"reasoning\":{\"effort\":\"xhigh\"}"));
     assert!(requests[1].contains("\"model\":\"gpt-5.6-luna\""));
     assert!(requests[1].contains("\"reasoning\":{\"effort\":\"max\"}"));
 }
@@ -563,7 +563,7 @@ fn summary_mode_retries_with_fallback_model_when_spark_is_rate_limited() {
     let requests = request_log.lock().expect("request log");
     assert_eq!(requests.len(), 2);
     assert!(requests[0].contains("\"model\":\"spark-test-model\""));
-    assert!(requests[0].contains("\"reasoning\":{\"effort\":\"low\"}"));
+    assert!(requests[0].contains("\"reasoning\":{\"effort\":\"xhigh\"}"));
     assert!(requests[1].contains("\"model\":\"frontier-test-model\""));
     assert!(requests[1].contains("\"reasoning\":{\"effort\":\"max\"}"));
 }
