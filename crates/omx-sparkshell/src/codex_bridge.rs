@@ -9,8 +9,10 @@ use std::time::Duration;
 
 pub const DEFAULT_SUMMARY_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_API_BASE_URL: &str = "http://127.0.0.1:14510";
-pub const DEFAULT_SPARK_MODEL: &str = "gpt-5.6-luna";
-pub const DEFAULT_STANDARD_MODEL: &str = "gpt-5.6-terra";
+pub const DEFAULT_SPARK_MODEL: &str = "gpt-5.3-codex-spark";
+pub const DEFAULT_FALLBACK_MODEL: &str = "gpt-5.6-luna";
+pub const DEFAULT_SPARK_REASONING_EFFORT: &str = "low";
+pub const DEFAULT_FALLBACK_REASONING_EFFORT: &str = "max";
 
 pub fn resolve_model() -> String {
     env::var("OMX_SPARKSHELL_MODEL")
@@ -38,7 +40,15 @@ pub fn resolve_fallback_model() -> String {
                 .ok()
                 .filter(|value| !value.trim().is_empty())
         })
-        .unwrap_or_else(|| DEFAULT_STANDARD_MODEL.to_string())
+        .unwrap_or_else(|| DEFAULT_FALLBACK_MODEL.to_string())
+}
+
+pub fn resolve_fallback_reasoning_effort() -> String {
+    env::var("OMX_SPARKSHELL_FALLBACK_REASONING_EFFORT")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_FALLBACK_REASONING_EFFORT.to_string())
 }
 
 pub fn resolve_instructions_file() -> Option<String> {
@@ -63,8 +73,9 @@ pub fn summarize_output(
     let prompt = build_summary_prompt(command, output);
     let model = resolve_model();
     let fallback_model = resolve_fallback_model();
+    let fallback_reasoning_effort = resolve_fallback_reasoning_effort();
     let timeout_ms = read_summary_timeout_ms();
-    match request_summary(&prompt, &model, timeout_ms) {
+    match request_summary(&prompt, &model, DEFAULT_SPARK_REASONING_EFFORT, timeout_ms) {
         Ok(stdout) => normalize_summary(&stdout).ok_or_else(|| {
             SparkshellError::SummaryBridge(
                 "local API returned no valid summary sections".to_string(),
@@ -73,7 +84,12 @@ pub fn summarize_output(
         Err(primary_error) => {
             let primary_message = primary_error.to_string();
             if fallback_model != model && should_retry_with_fallback(&primary_message) {
-                match request_summary(&prompt, &fallback_model, timeout_ms) {
+                match request_summary(
+                    &prompt,
+                    &fallback_model,
+                    &fallback_reasoning_effort,
+                    timeout_ms,
+                ) {
                     Ok(fallback_stdout) => normalize_summary(&fallback_stdout).ok_or_else(|| {
                         SparkshellError::SummaryBridge(
                             "local API fallback returned no valid summary sections".to_string(),
@@ -93,7 +109,31 @@ pub fn summarize_output(
 }
 
 fn should_retry_with_fallback(stderr: &str) -> bool {
-    let normalized = stderr.to_ascii_lowercase();
+    let normalized = stderr
+        .to_ascii_lowercase()
+        .replace('-', " ")
+        .replace('_', " ")
+        .replace('/', " ");
+    if [
+        "context window",
+        "context length",
+        "input size",
+        "input token",
+        "input tokens",
+        "maximum input",
+        "max input",
+        "output token",
+        "output token budget",
+        "output token limit",
+        "output length",
+        "maximum output",
+        "max output",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+    {
+        return false;
+    }
     [
         "quota",
         "rate limit",
@@ -104,15 +144,24 @@ fn should_retry_with_fallback(stderr: &str) -> bool {
         "model not found",
         "no access",
         "capacity",
+        "tokens exhausted",
+        "tokens depleted",
+        "token quota",
+        "usage limit",
     ]
     .iter()
     .any(|needle| normalized.contains(needle))
 }
 
-fn request_summary(prompt: &str, model: &str, timeout_ms: u64) -> Result<String, SparkshellError> {
+fn request_summary(
+    prompt: &str,
+    model: &str,
+    reasoning_effort: &str,
+    timeout_ms: u64,
+) -> Result<String, SparkshellError> {
     let api_base_url = resolve_api_base_url();
     let endpoint = join_api_path(&api_base_url, "/v1/responses");
-    let request = build_responses_request(prompt, model)?;
+    let request = build_responses_request(prompt, model, reasoning_effort)?;
     let response_body = post_json(&endpoint, &request, timeout_ms, resolve_api_bearer())?;
     extract_output_text(&response_body).ok_or_else(|| {
         SparkshellError::SummaryBridge("local API response did not include output_text".to_string())
@@ -158,11 +207,18 @@ fn resolve_api_bearer() -> Option<String> {
         })
 }
 
-fn build_responses_request(prompt: &str, model: &str) -> Result<String, SparkshellError> {
+fn build_responses_request(
+    prompt: &str,
+    model: &str,
+    reasoning_effort: &str,
+) -> Result<String, SparkshellError> {
     let mut fields = vec![
         format!("\"model\":{}", json_string(model)),
         format!("\"input\":{}", json_string(prompt)),
-        "\"reasoning\":{\"effort\":\"low\"}".to_string(),
+        format!(
+            "\"reasoning\":{{\"effort\":{}}}",
+            json_string(reasoning_effort)
+        ),
         "\"stream\":false".to_string(),
     ];
 
@@ -320,7 +376,7 @@ fn is_loopback_host(host: &str) -> bool {
     if host == "localhost" {
         return true;
     }
-    let trimmed = host.trim_matches(['[', ']']);
+    let trimmed = host.trim_matches(|ch| ch == '[' || ch == ']');
     trimmed
         .parse::<IpAddr>()
         .map(|addr| addr.is_loopback())
@@ -558,8 +614,9 @@ fn render_section(name: &str, entries: &[String]) -> String {
 mod tests {
     use super::{
         extract_output_text, normalize_summary, parse_http_url, read_summary_timeout_ms,
-        resolve_fallback_model, resolve_instructions_file, resolve_model, DEFAULT_SPARK_MODEL,
-        DEFAULT_STANDARD_MODEL, DEFAULT_SUMMARY_TIMEOUT_MS,
+        resolve_fallback_model, resolve_fallback_reasoning_effort, resolve_instructions_file,
+        resolve_model, should_retry_with_fallback, DEFAULT_FALLBACK_MODEL, DEFAULT_SPARK_MODEL,
+        DEFAULT_SUMMARY_TIMEOUT_MS,
     };
     use crate::test_support::env_lock;
     use std::env;
@@ -580,13 +637,13 @@ mod tests {
     }
 
     #[test]
-    fn fallback_model_resolution_prefers_override_then_default_standard() {
+    fn fallback_model_resolution_prefers_override_then_default_fallback() {
         let _guard = env_lock();
         unsafe {
             env::remove_var("OMX_SPARKSHELL_FALLBACK_MODEL");
             env::remove_var("OMX_DEFAULT_STANDARD_MODEL");
         }
-        assert_eq!(resolve_fallback_model(), DEFAULT_STANDARD_MODEL);
+        assert_eq!(resolve_fallback_model(), DEFAULT_FALLBACK_MODEL);
 
         unsafe {
             env::set_var("OMX_DEFAULT_STANDARD_MODEL", "standard-a");
@@ -597,6 +654,61 @@ mod tests {
             env::set_var("OMX_SPARKSHELL_FALLBACK_MODEL", "standard-b");
         }
         assert_eq!(resolve_fallback_model(), "standard-b");
+    }
+
+    #[test]
+    fn fallback_reasoning_effort_defaults_to_max_and_uses_trimmed_override() {
+        let _guard = env_lock();
+        unsafe {
+            env::remove_var("OMX_SPARKSHELL_FALLBACK_REASONING_EFFORT");
+        }
+        assert_eq!(resolve_fallback_reasoning_effort(), "max");
+
+        unsafe {
+            env::set_var("OMX_SPARKSHELL_FALLBACK_REASONING_EFFORT", " max ");
+        }
+        assert_eq!(resolve_fallback_reasoning_effort(), "max");
+
+        unsafe {
+            env::remove_var("OMX_SPARKSHELL_FALLBACK_REASONING_EFFORT");
+        }
+    }
+
+    #[test]
+    fn fallback_retry_accepts_attributed_token_usage_exhaustion() {
+        for message in [
+            "tokens exhausted for spark usage",
+            "tokens depleted for spark usage",
+            "token quota reached for spark usage",
+            "spark usage limit reached",
+        ] {
+            assert!(
+                should_retry_with_fallback(message),
+                "expected retry for: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_retry_rejects_context_input_and_output_token_limit_failures() {
+        for message in [
+            "context window exceeded while tokens exhausted",
+            "input token limit exceeded despite token quota",
+            "input size too large; usage limit reached",
+            "output token budget exceeded after tokens depleted",
+            "output length limit reached; token quota exceeded",
+            "context-window exceeded while tokens exhausted",
+            "input-token limit exceeded despite token quota",
+            "input_size too large; usage limit reached",
+            "output-token-budget exceeded after tokens depleted",
+            "output_length limit reached; token quota exceeded",
+            "output tokens exhausted",
+        ] {
+            assert!(
+                !should_retry_with_fallback(message),
+                "expected no retry for: {message}"
+            );
+        }
     }
 
     #[test]

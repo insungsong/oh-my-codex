@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn sparkshell_bin() -> &'static str {
     env!("CARGO_BIN_EXE_omx-sparkshell")
@@ -56,6 +56,42 @@ where
             let (status, body) = handler(request);
             write_http_response(stream, status, &body);
         }
+    });
+    (format!("http://{}", address), handle)
+}
+
+fn start_api_server_with_timeout<F>(
+    expected_requests: usize,
+    accept_timeout: Duration,
+    mut handler: F,
+) -> (String, JoinHandle<usize>)
+where
+    F: FnMut(String) -> (u16, String) + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind api server");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking api server");
+    let address = listener.local_addr().expect("api address");
+    let handle = thread::spawn(move || {
+        let deadline = Instant::now() + accept_timeout;
+        let mut request_count = 0;
+        while request_count < expected_requests && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking api stream");
+                    let request = read_http_request(stream.try_clone().expect("clone stream"));
+                    let (status, body) = handler(request);
+                    write_http_response(stream, status, &body);
+                    request_count += 1;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept api request: {error}"),
+            }
+        }
+        request_count
     });
     (format!("http://{}", address), handle)
 }
@@ -265,6 +301,103 @@ fn summary_failure_falls_back_to_raw_output_with_notice() {
 }
 
 #[test]
+fn summary_mode_retries_when_tokens_are_exhausted() {
+    let request_log = Arc::new(Mutex::new(Vec::new()));
+    let request_log_for_server = Arc::clone(&request_log);
+    let (base_url, server) =
+        start_api_server_with_timeout(2, Duration::from_secs(1), move |request| {
+            let request_number = {
+                let mut requests = request_log_for_server.lock().expect("request log");
+                requests.push(request);
+                requests.len()
+            };
+            if request_number == 1 {
+                (
+                    400,
+                    "{\"error\":\"tokens exhausted for spark usage\"}".to_string(),
+                )
+            } else {
+                (
+                    200,
+                    response_json("- summary: token fallback recovered summary"),
+                )
+            }
+        });
+
+    let output = Command::new(sparkshell_bin())
+        .env("OMX_API_BASE_URL", base_url)
+        .env("OMX_SPARKSHELL_LINES", "1")
+        .env("OMX_SPARKSHELL_MODEL", "spark-test-model")
+        .env("OMX_SPARKSHELL_FALLBACK_MODEL", "luna-test-model")
+        .env("OMX_SPARKSHELL_FALLBACK_REASONING_EFFORT", "max")
+        .arg("sh")
+        .arg("-c")
+        .arg("printf 'one\ntwo\n'")
+        .output()
+        .expect("run sparkshell");
+    assert_eq!(server.join().expect("api server"), 2);
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("token fallback recovered summary"));
+
+    let requests = request_log.lock().expect("request log");
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("\"model\":\"spark-test-model\""));
+    assert!(requests[1].contains("\"model\":\"luna-test-model\""));
+    assert!(requests[1].contains("\"reasoning\":{\"effort\":\"max\"}"));
+}
+
+#[test]
+fn summary_mode_uses_spark_low_and_luna_max_defaults() {
+    let request_log = Arc::new(Mutex::new(Vec::new()));
+    let request_log_for_server = Arc::clone(&request_log);
+    let (base_url, server) = start_api_server(2, move |request| {
+        let request_number = {
+            let mut requests = request_log_for_server.lock().expect("request log");
+            requests.push(request);
+            requests.len()
+        };
+        if request_number == 1 {
+            (
+                429,
+                "{\"error\":\"quota exhausted for spark model\"}".to_string(),
+            )
+        } else {
+            (
+                200,
+                response_json("- summary: default fallback recovered summary"),
+            )
+        }
+    });
+
+    let output = Command::new(sparkshell_bin())
+        .env("OMX_API_BASE_URL", base_url)
+        .env("OMX_SPARKSHELL_LINES", "1")
+        .env_remove("OMX_SPARKSHELL_MODEL")
+        .env_remove("OMX_DEFAULT_SPARK_MODEL")
+        .env_remove("OMX_SPARK_MODEL")
+        .env_remove("OMX_SPARKSHELL_FALLBACK_MODEL")
+        .env_remove("OMX_DEFAULT_STANDARD_MODEL")
+        .env_remove("OMX_SPARKSHELL_FALLBACK_REASONING_EFFORT")
+        .arg("sh")
+        .arg("-c")
+        .arg("printf 'one\ntwo\n'")
+        .output()
+        .expect("run sparkshell");
+    server.join().expect("api server");
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("default fallback recovered summary"));
+
+    let requests = request_log.lock().expect("request log");
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("\"model\":\"gpt-5.3-codex-spark\""));
+    assert!(requests[0].contains("\"reasoning\":{\"effort\":\"low\"}"));
+    assert!(requests[1].contains("\"model\":\"gpt-5.6-luna\""));
+    assert!(requests[1].contains("\"reasoning\":{\"effort\":\"max\"}"));
+}
+
+#[test]
 fn summary_mode_retries_with_fallback_model_when_spark_is_unavailable() {
     let request_log = Arc::new(Mutex::new(Vec::new()));
     let request_log_for_server = Arc::clone(&request_log);
@@ -291,6 +424,7 @@ fn summary_mode_retries_with_fallback_model_when_spark_is_unavailable() {
         .env("OMX_SPARKSHELL_LINES", "1")
         .env("OMX_SPARKSHELL_MODEL", "spark-test-model")
         .env("OMX_SPARKSHELL_FALLBACK_MODEL", "frontier-test-model")
+        .env("OMX_SPARKSHELL_FALLBACK_REASONING_EFFORT", "max")
         .arg("sh")
         .arg("-c")
         .arg("printf 'one\ntwo\n'")
@@ -305,7 +439,9 @@ fn summary_mode_retries_with_fallback_model_when_spark_is_unavailable() {
     let requests = request_log.lock().expect("request log");
     assert_eq!(requests.len(), 2);
     assert!(requests[0].contains("\"model\":\"spark-test-model\""));
+    assert!(requests[0].contains("\"reasoning\":{\"effort\":\"low\"}"));
     assert!(requests[1].contains("\"model\":\"frontier-test-model\""));
+    assert!(requests[1].contains("\"reasoning\":{\"effort\":\"max\"}"));
 }
 
 #[test]
