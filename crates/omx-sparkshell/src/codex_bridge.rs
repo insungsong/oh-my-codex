@@ -14,6 +14,23 @@ pub const DEFAULT_FALLBACK_MODEL: &str = "gpt-5.6-luna";
 pub const DEFAULT_SPARK_REASONING_EFFORT: &str = "low";
 pub const DEFAULT_FALLBACK_REASONING_EFFORT: &str = "max";
 
+#[derive(Debug)]
+enum SummaryRequestError {
+    Http { status_code: u16, body: String },
+    Other(SparkshellError),
+}
+
+impl std::fmt::Display for SummaryRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http { status_code, body } => {
+                write!(f, "local API returned HTTP {status_code}: {body}")
+            }
+            Self::Other(error) => error.fmt(f),
+        }
+    }
+}
+
 pub fn resolve_model() -> String {
     env::var("OMX_SPARKSHELL_MODEL")
         .ok()
@@ -83,7 +100,7 @@ pub fn summarize_output(
         }),
         Err(primary_error) => {
             let primary_message = primary_error.to_string();
-            if fallback_model != model && should_retry_with_fallback(&primary_message) {
+            if fallback_model != model && should_retry_with_fallback_error(&primary_error) {
                 match request_summary(
                     &prompt,
                     &fallback_model,
@@ -108,8 +125,24 @@ pub fn summarize_output(
     }
 }
 
+#[cfg(test)]
 fn should_retry_with_fallback(stderr: &str) -> bool {
-    let normalized = stderr
+    should_retry_with_fallback_parts(None, stderr)
+}
+
+fn should_retry_with_fallback_error(error: &SummaryRequestError) -> bool {
+    match error {
+        SummaryRequestError::Http { status_code, body } => {
+            should_retry_with_fallback_parts(Some(*status_code), body)
+        }
+        SummaryRequestError::Other(error) => {
+            should_retry_with_fallback_parts(None, &error.to_string())
+        }
+    }
+}
+
+fn should_retry_with_fallback_parts(status_code: Option<u16>, message: &str) -> bool {
+    let normalized = message
         .to_ascii_lowercase()
         .replace('-', " ")
         .replace('_', " ")
@@ -117,15 +150,24 @@ fn should_retry_with_fallback(stderr: &str) -> bool {
     if [
         "context window",
         "context length",
+        "context too long",
         "input size",
         "input token",
         "input tokens",
+        "input too large",
+        "input exceeds",
+        "input too many tokens",
+        "too many input tokens",
         "maximum input",
         "max input",
         "output token",
         "output token budget",
         "output token limit",
         "output length",
+        "output too large",
+        "output exceeds",
+        "output too many tokens",
+        "too many output tokens",
         "maximum output",
         "max output",
     ]
@@ -134,23 +176,98 @@ fn should_retry_with_fallback(stderr: &str) -> bool {
     {
         return false;
     }
-    [
-        "quota",
-        "rate limit",
-        "429",
-        "unavailable",
-        "not available",
+
+    let has_explicit_capacity_marker = [
+        "capacity",
+        "overload",
+        "server busy",
+        "service busy",
+        "backend busy",
+        "currently busy",
+        "is busy",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle));
+
+    if [
         "unknown model",
         "model not found",
+        "model unavailable",
+        "model is unavailable",
+        "model not available",
         "no access",
-        "capacity",
-        "tokens exhausted",
-        "tokens depleted",
-        "token quota",
-        "usage limit",
+        "permission denied",
+        "access denied",
+        "unauthorized",
+        "forbidden",
     ]
     .iter()
     .any(|needle| normalized.contains(needle))
+    {
+        return false;
+    }
+
+    if status_code == Some(429) {
+        return true;
+    }
+
+    let has_retryable_structured_code = has_retryable_error_code(message);
+
+    if ["unavailable", "not available"]
+        .iter()
+        .any(|needle| normalized.contains(needle))
+        && !has_explicit_capacity_marker
+        && !has_retryable_structured_code
+    {
+        return false;
+    }
+
+    if has_retryable_structured_code {
+        return true;
+    }
+
+    has_explicit_capacity_marker
+        || [
+            "quota",
+            "rate limit",
+            "tokens exhausted",
+            "tokens depleted",
+            "token quota",
+            "token usage limit",
+            "usage limit reached",
+        ]
+        .iter()
+        .any(|needle| normalized.contains(needle))
+}
+
+fn has_retryable_error_code(body: &str) -> bool {
+    for field in ["code", "type"] {
+        if let Some(code) = extract_json_string_field(body, field) {
+            let normalized = code
+                .to_ascii_lowercase()
+                .replace('-', " ")
+                .replace('_', " ")
+                .replace('/', " ");
+            if [
+                "rate limit",
+                "quota",
+                "capacity",
+                "overload",
+                "server busy",
+                "token usage exhausted",
+                "tokens exhausted",
+                "tokens depleted",
+                "token quota",
+                "token usage limit",
+            ]
+            .iter()
+            .any(|needle| normalized.contains(needle))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn request_summary(
@@ -158,13 +275,16 @@ fn request_summary(
     model: &str,
     reasoning_effort: &str,
     timeout_ms: u64,
-) -> Result<String, SparkshellError> {
+) -> Result<String, SummaryRequestError> {
     let api_base_url = resolve_api_base_url();
     let endpoint = join_api_path(&api_base_url, "/v1/responses");
-    let request = build_responses_request(prompt, model, reasoning_effort)?;
+    let request = build_responses_request(prompt, model, reasoning_effort)
+        .map_err(SummaryRequestError::Other)?;
     let response_body = post_json(&endpoint, &request, timeout_ms, resolve_api_bearer())?;
     extract_output_text(&response_body).ok_or_else(|| {
-        SparkshellError::SummaryBridge("local API response did not include output_text".to_string())
+        SummaryRequestError::Other(SparkshellError::SummaryBridge(
+            "local API response did not include output_text".to_string(),
+        ))
     })
 }
 
@@ -248,8 +368,8 @@ fn post_json(
     body: &str,
     timeout_ms: u64,
     bearer: Option<String>,
-) -> Result<String, SparkshellError> {
-    let parsed = parse_http_url(url)?;
+) -> Result<String, SummaryRequestError> {
+    let parsed = parse_http_url(url).map_err(SummaryRequestError::Other)?;
     let timeout = Duration::from_millis(timeout_ms);
     let mut addrs = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
@@ -258,21 +378,27 @@ fn post_json(
                 "failed to resolve local API host `{}`: {error}",
                 parsed.host
             ))
-        })?;
+        })
+        .map_err(SummaryRequestError::Other)?;
     let addr = addrs.next().ok_or_else(|| {
-        SparkshellError::SummaryBridge(format!(
+        SummaryRequestError::Other(SparkshellError::SummaryBridge(format!(
             "failed to resolve local API host `{}`",
             parsed.host
-        ))
+        )))
     })?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|error| map_api_io_error(error, timeout_ms, "local API connection failed"))?;
-    stream.set_read_timeout(Some(timeout)).map_err(|error| {
-        map_api_io_error(error, timeout_ms, "local API read timeout setup failed")
-    })?;
-    stream.set_write_timeout(Some(timeout)).map_err(|error| {
-        map_api_io_error(error, timeout_ms, "local API write timeout setup failed")
-    })?;
+        .map_err(|error| map_api_io_error(error, timeout_ms, "local API connection failed"))
+        .map_err(SummaryRequestError::Other)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| map_api_io_error(error, timeout_ms, "local API read timeout setup failed"))
+        .map_err(SummaryRequestError::Other)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|error| {
+            map_api_io_error(error, timeout_ms, "local API write timeout setup failed")
+        })
+        .map_err(SummaryRequestError::Other)?;
 
     let host_header = if parsed.explicit_port {
         format!("{}:{}", parsed.host, parsed.port)
@@ -289,18 +415,23 @@ fn post_json(
     );
     stream
         .write_all(request.as_bytes())
-        .map_err(|error| map_api_io_error(error, timeout_ms, "local API write failed"))?;
+        .map_err(|error| map_api_io_error(error, timeout_ms, "local API write failed"))
+        .map_err(SummaryRequestError::Other)?;
     stream
         .flush()
-        .map_err(|error| map_api_io_error(error, timeout_ms, "local API flush failed"))?;
+        .map_err(|error| map_api_io_error(error, timeout_ms, "local API flush failed"))
+        .map_err(SummaryRequestError::Other)?;
 
     let mut raw = Vec::new();
     stream
         .read_to_end(&mut raw)
-        .map_err(|error| map_api_io_error(error, timeout_ms, "local API read failed"))?;
+        .map_err(|error| map_api_io_error(error, timeout_ms, "local API read failed"))
+        .map_err(SummaryRequestError::Other)?;
     let response = String::from_utf8_lossy(&raw);
     let (head, response_body) = response.split_once("\r\n\r\n").ok_or_else(|| {
-        SparkshellError::SummaryBridge("local API returned malformed HTTP response".to_string())
+        SummaryRequestError::Other(SparkshellError::SummaryBridge(
+            "local API returned malformed HTTP response".to_string(),
+        ))
     })?;
     let status_line = head.lines().next().unwrap_or_default();
     let status_code = status_line
@@ -308,13 +439,15 @@ fn post_json(
         .nth(1)
         .and_then(|value| value.parse::<u16>().ok())
         .ok_or_else(|| {
-            SparkshellError::SummaryBridge("local API returned malformed HTTP status".to_string())
+            SummaryRequestError::Other(SparkshellError::SummaryBridge(
+                "local API returned malformed HTTP status".to_string(),
+            ))
         })?;
     if !(200..300).contains(&status_code) {
-        return Err(SparkshellError::SummaryBridge(format!(
-            "local API returned HTTP {status_code}: {}",
-            response_body.trim()
-        )));
+        return Err(SummaryRequestError::Http {
+            status_code,
+            body: response_body.trim().to_string(),
+        });
     }
     Ok(response_body.to_string())
 }
@@ -615,7 +748,8 @@ mod tests {
     use super::{
         extract_output_text, normalize_summary, parse_http_url, read_summary_timeout_ms,
         resolve_fallback_model, resolve_fallback_reasoning_effort, resolve_instructions_file,
-        resolve_model, should_retry_with_fallback, DEFAULT_FALLBACK_MODEL, DEFAULT_SPARK_MODEL,
+        resolve_model, should_retry_with_fallback, should_retry_with_fallback_error,
+        SummaryRequestError, DEFAULT_FALLBACK_MODEL, DEFAULT_SPARK_MODEL,
         DEFAULT_SUMMARY_TIMEOUT_MS,
     };
     use crate::test_support::env_lock;
@@ -690,6 +824,49 @@ mod tests {
     }
 
     #[test]
+    fn fallback_retry_accepts_explicit_quota_rate_and_capacity_signals() {
+        for message in [
+            "quota exceeded for spark model",
+            "rate limit exceeded for spark model",
+            "spark capacity exhausted",
+            "summary service overloaded",
+            "summary server busy",
+        ] {
+            assert!(
+                should_retry_with_fallback(message),
+                "expected retry for: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_retry_uses_approved_structured_codes_and_blocks_size_error_codes() {
+        assert!(should_retry_with_fallback_error(
+            &SummaryRequestError::Http {
+                status_code: 503,
+                body: r#"{"error":{"code":"rate_limit_exceeded","message":"service unavailable"}}"#
+                    .to_string(),
+            }
+        ));
+
+        for code in [
+            "context_length_exceeded",
+            "input_too_large",
+            "input_tokens_exceeded",
+            "output_tokens_exceeded",
+            "output_length_exceeded",
+        ] {
+            assert!(
+                !should_retry_with_fallback_error(&SummaryRequestError::Http {
+                    status_code: 429,
+                    body: format!(r#"{{"error":{{"code":"{code}"}}}}"#),
+                }),
+                "expected no retry for: {code}"
+            );
+        }
+    }
+
+    #[test]
     fn fallback_retry_rejects_context_input_and_output_token_limit_failures() {
         for message in [
             "context window exceeded while tokens exhausted",
@@ -703,6 +880,25 @@ mod tests {
             "output-token-budget exceeded after tokens depleted",
             "output_length limit reached; token quota exceeded",
             "output tokens exhausted",
+        ] {
+            assert!(
+                !should_retry_with_fallback(message),
+                "expected no retry for: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_retry_rejects_model_access_and_general_availability_failures() {
+        for message in [
+            "unknown model requested",
+            "model not found",
+            "no access to this model",
+            "permission denied for this model",
+            "HTTP 503: service unavailable",
+            "model is unavailable",
+            "model not available",
+            "HTTP 500: internal server error",
         ] {
             assert!(
                 !should_retry_with_fallback(message),

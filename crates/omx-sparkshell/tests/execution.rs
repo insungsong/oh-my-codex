@@ -348,6 +348,130 @@ fn summary_mode_retries_when_tokens_are_exhausted() {
 }
 
 #[test]
+fn summary_mode_retries_once_for_http_429_with_generic_unavailable_body() {
+    let request_log = Arc::new(Mutex::new(Vec::new()));
+    let request_log_for_server = Arc::clone(&request_log);
+    let (base_url, server) =
+        start_api_server_with_timeout(2, Duration::from_secs(1), move |request| {
+            let request_number = {
+                let mut requests = request_log_for_server.lock().expect("request log");
+                requests.push(request);
+                requests.len()
+            };
+            if request_number == 1 {
+                (429, "{\"error\":\"service unavailable\"}".to_string())
+            } else {
+                (
+                    200,
+                    response_json("- summary: generic 429 fallback recovered summary"),
+                )
+            }
+        });
+
+    let output = Command::new(sparkshell_bin())
+        .env("OMX_API_BASE_URL", base_url)
+        .env("OMX_SPARKSHELL_LINES", "1")
+        .env("OMX_SPARKSHELL_MODEL", "spark-test-model")
+        .env("OMX_SPARKSHELL_FALLBACK_MODEL", "luna-test-model")
+        .env("OMX_SPARKSHELL_FALLBACK_REASONING_EFFORT", "max")
+        .arg("sh")
+        .arg("-c")
+        .arg("printf 'one\ntwo\n'")
+        .output()
+        .expect("run sparkshell");
+
+    assert_eq!(server.join().expect("api server"), 2);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("generic 429 fallback recovered summary")
+    );
+
+    let requests = request_log.lock().expect("request log");
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("\"model\":\"spark-test-model\""));
+    assert!(requests[1].contains("\"model\":\"luna-test-model\""));
+    assert!(requests[1].contains("\"reasoning\":{\"effort\":\"max\"}"));
+}
+
+#[test]
+fn summary_mode_does_not_retry_for_ineligible_429_or_generic_5xx_responses() {
+    for (name, status, body) in [
+        (
+            "context window",
+            429,
+            r#"{"error":"context window exceeded while tokens exhausted"}"#,
+        ),
+        (
+            "input size",
+            429,
+            r#"{"error":"input size too large despite token quota"}"#,
+        ),
+        (
+            "input token",
+            429,
+            r#"{"error":"input token limit exceeded despite usage limit"}"#,
+        ),
+        (
+            "output token",
+            429,
+            r#"{"error":"output token budget exceeded after tokens depleted"}"#,
+        ),
+        (
+            "output length",
+            429,
+            r#"{"error":"output length limit reached after token quota"}"#,
+        ),
+        (
+            "permission",
+            429,
+            r#"{"error":"permission denied for Spark"}"#,
+        ),
+        (
+            "model access",
+            429,
+            r#"{"error":"unknown model requested"}"#,
+        ),
+        ("generic 5xx", 503, r#"{"error":"service unavailable"}"#),
+    ] {
+        let request_log = Arc::new(Mutex::new(Vec::new()));
+        let request_log_for_server = Arc::clone(&request_log);
+        let (base_url, server) =
+            start_api_server_with_timeout(2, Duration::from_secs(1), move |request| {
+                request_log_for_server
+                    .lock()
+                    .expect("request log")
+                    .push(request);
+                (status, body.to_string())
+            });
+
+        let output = Command::new(sparkshell_bin())
+            .env("OMX_API_BASE_URL", base_url)
+            .env("OMX_SPARKSHELL_LINES", "1")
+            .env("OMX_SPARKSHELL_MODEL", "spark-test-model")
+            .env("OMX_SPARKSHELL_FALLBACK_MODEL", "luna-test-model")
+            .arg("sh")
+            .arg("-c")
+            .arg("printf 'one\ntwo\n'")
+            .output()
+            .expect("run sparkshell");
+
+        assert!(output.status.success(), "{name}");
+        assert_eq!(
+            server.join().expect("api server"),
+            1,
+            "fallback request for {name} limit"
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "one\ntwo\n");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("summary unavailable"));
+
+        let requests = request_log.lock().expect("request log");
+        assert_eq!(requests.len(), 1, "fallback request for {name} limit");
+        assert!(requests[0].contains("\"model\":\"spark-test-model\""));
+        assert!(!requests[0].contains("\"model\":\"luna-test-model\""));
+    }
+}
+
+#[test]
 fn summary_mode_uses_spark_low_and_luna_max_defaults() {
     let request_log = Arc::new(Mutex::new(Vec::new()));
     let request_log_for_server = Arc::clone(&request_log);
@@ -398,7 +522,7 @@ fn summary_mode_uses_spark_low_and_luna_max_defaults() {
 }
 
 #[test]
-fn summary_mode_retries_with_fallback_model_when_spark_is_unavailable() {
+fn summary_mode_retries_with_fallback_model_when_spark_is_rate_limited() {
     let request_log = Arc::new(Mutex::new(Vec::new()));
     let request_log_for_server = Arc::clone(&request_log);
     let (base_url, server) = start_api_server(2, move |request| {
